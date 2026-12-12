@@ -1,10 +1,11 @@
 // /lib/services/publishing.ts — Multi-Platform Publishing Pipeline
 //
-// Publishes content to the 7 supported social platforms. TikTok and
+// Publishes content to the supported social platforms. TikTok and
 // Instagram are real implementations (calling their actual public
-// APIs with the user's OAuth access token). The other 5 are structured
-// mocks that return realistic success/failure shapes so the rest of
-// the app works end-to-end — swap them for real calls when keys land.
+// APIs with the user's OAuth access token). The remaining platforms
+// have no real API implementation yet and return an explicit
+// NOT_IMPLEMENTED failure — they never report success for a post
+// that was not made.
 //
 // Coordination: reads OAuth tokens from the social_connections table
 // via getDecryptedAccessToken() from /lib/services/social-connections.
@@ -82,8 +83,8 @@ export interface PublishResult {
   publishedAt: string;
   error?: string;
   code?: string;
-  /** Mock-only: which "mode" the structured mock used. Useful for
-   *  debugging. */
+  /** Which path produced this result. Only "real" is emitted now that
+   *  the mock fallbacks are gone. */
   mode?: "real" | "mock";
 }
 
@@ -140,17 +141,60 @@ export function ensureSchema(): void {
   _schemaReady = true;
 }
 
+// ─── HTTP helpers ───────────────────────────────────────────────
+const REQUEST_TIMEOUT_MS = 15_000;
+const POLL_INTERVAL_MS = 2_000;
+const POLL_ATTEMPTS = 10;
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+/** fetch() with a hard timeout, so a hung platform API cannot hold the
+ *  request open forever. */
+async function apiFetch(url: string, init: RequestInit = {}): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Pull the most useful human-readable message out of an error body. */
+async function readErrorMessage(res: Response): Promise<string> {
+  const fallback = res.statusText || `HTTP ${res.status}`;
+  try {
+    const text = await res.text();
+    if (!text) return fallback;
+    try {
+      const body: any = JSON.parse(text);
+      const msg =
+        body?.error?.message ||
+        body?.error_description ||
+        body?.message ||
+        body?.error?.error_user_msg ||
+        body?.error?.code;
+      if (msg) return typeof msg === "string" ? msg : JSON.stringify(msg);
+    } catch {
+      // not JSON — fall through to the raw body
+    }
+    return text.slice(0, 300) || fallback;
+  } catch {
+    return fallback;
+  }
+}
+
 // ─── Per-platform publishers ────────────────────────────────────
 
 /**
- * TikTok Content Posting API — direct video publish.
- * Real endpoint: https://open.tiktokapis.com/v2/post/publish/video/init/
- * For init_then_post flow, the real call also needs a chunked upload
- * step. We implement the post-finalize step that the frontend would
- * trigger after the video finishes uploading via the /init endpoint.
- * For now: we hit the v2 publish endpoint with the public-info shape.
- * If the call fails (no real access, 4xx, 5xx) we fall back to a
- * deterministic mock so the rest of the app works in dev.
+ * TikTok Content Posting API — direct post via PULL_FROM_URL, then
+ * poll the publish status endpoint until the post is live so we can
+ * report the real share URL.
+ *
+ *   init:   POST https://open.tiktokapis.com/v2/post/publish/video/init/
+ *   status: POST https://open.tiktokapis.com/v2/post/publish/status/fetch/
  */
 async function publishTikTok(
   userId: string,
@@ -173,10 +217,11 @@ async function publishTikTok(
       error: "TikTok requires a video URL.", code: "NO_MEDIA", mode: "real",
     };
   }
-  // Attempt the real call. If it fails for any reason (network, 401,
-  // etc.) fall back to a deterministic mock so the dev flow works.
+
+  // ── Step 1: init the post ──────────────────────────────────────
+  let publishId: string | undefined;
   try {
-    const res = await fetch("https://open.tiktokapis.com/v2/post/publish/video/init/", {
+    const res = await apiFetch("https://open.tiktokapis.com/v2/post/publish/video/init/", {
       method: "POST",
       headers: {
         Authorization: `Bearer ${accessToken}`,
@@ -197,28 +242,130 @@ async function publishTikTok(
         },
       }),
     });
-    if (res.ok) {
-      const data: any = await res.json().catch(() => ({}));
+
+    if (!res.ok) {
       return {
-        success: true, platform: "tiktok", publishedAt, mode: "real",
-        platformPostId: data?.data?.publish_id || `tt_${Date.now()}`,
-        postUrl:
-          data?.data?.share_url ||
-          `https://www.tiktok.com/@user/video/${Date.now()}`,
+        success: false, platform: "tiktok", publishedAt, mode: "real",
+        code: "TIKTOK_INIT_FAILED",
+        error: `TikTok rejected the upload (HTTP ${res.status}): ${await readErrorMessage(res)}`,
       };
     }
-    // 4xx/5xx — fall through to mock so the dev flow keeps working.
-    return mockPublish("tiktok", req, publishedAt, `tiktok_api_${res.status}`);
-  } catch (e) {
-    return mockPublish("tiktok", req, publishedAt, "tiktok_network_error");
+
+    const body: any = await res.json().catch(() => ({}));
+    // TikTok returns HTTP 200 with an error envelope on failure.
+    const apiError = body?.error;
+    if (apiError && apiError.code && apiError.code !== "ok") {
+      return {
+        success: false, platform: "tiktok", publishedAt, mode: "real",
+        code: "TIKTOK_INIT_FAILED",
+        error: `TikTok rejected the upload (${apiError.code}): ${apiError.message || "no message"}`,
+      };
+    }
+    publishId = body?.data?.publish_id;
+    if (!publishId) {
+      return {
+        success: false, platform: "tiktok", publishedAt, mode: "real",
+        code: "TIKTOK_NO_PUBLISH_ID",
+        error: "TikTok did not return a publish_id; the post was not created.",
+      };
+    }
+  } catch (e: any) {
+    return {
+      success: false, platform: "tiktok", publishedAt, mode: "real",
+      code: "TIKTOK_NETWORK_ERROR",
+      error: `Could not reach TikTok: ${e?.message || String(e)}`,
+    };
   }
+
+  // ── Step 2: poll until the post is live, so we can report the
+  //    real share_url instead of inventing one. ────────────────────
+  let lastStatus = "UNKNOWN";
+  try {
+    for (let attempt = 0; attempt < POLL_ATTEMPTS; attempt++) {
+      const res = await apiFetch("https://open.tiktokapis.com/v2/post/publish/status/fetch/", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          "Content-Type": "application/json; charset=UTF-8",
+        },
+        body: JSON.stringify({ publish_id: publishId }),
+      });
+
+      if (!res.ok) {
+        return {
+          success: false, platform: "tiktok", publishedAt, mode: "real",
+          platformPostId: publishId,
+          code: "TIKTOK_STATUS_FAILED",
+          error: `TikTok status check failed (HTTP ${res.status}): ${await readErrorMessage(res)}`,
+        };
+      }
+
+      const body: any = await res.json().catch(() => ({}));
+      const apiError = body?.error;
+      if (apiError && apiError.code && apiError.code !== "ok") {
+        return {
+          success: false, platform: "tiktok", publishedAt, mode: "real",
+          platformPostId: publishId,
+          code: "TIKTOK_STATUS_FAILED",
+          error: `TikTok status check failed (${apiError.code}): ${apiError.message || "no message"}`,
+        };
+      }
+
+      const data = body?.data || {};
+      lastStatus = data.status || "UNKNOWN";
+
+      if (lastStatus === "FAILED") {
+        return {
+          success: false, platform: "tiktok", publishedAt, mode: "real",
+          platformPostId: publishId,
+          code: "TIKTOK_PUBLISH_FAILED",
+          error: `TikTok failed to publish the video: ${data.fail_reason || "no reason given"}`,
+        };
+      }
+
+      if (lastStatus === "PUBLISH_COMPLETE") {
+        const postId =
+          data.publicaly_available_post_id?.[0] ??
+          data.publicly_available_post_id?.[0] ??
+          publishId;
+        return {
+          success: true, platform: "tiktok", publishedAt, mode: "real",
+          platformPostId: String(postId),
+          // Only the URL TikTok reports — never a synthesized one.
+          postUrl: data.post_info?.share_url || undefined,
+        };
+      }
+
+      if (attempt < POLL_ATTEMPTS - 1) await sleep(POLL_INTERVAL_MS);
+    }
+  } catch (e: any) {
+    return {
+      success: false, platform: "tiktok", publishedAt, mode: "real",
+      platformPostId: publishId,
+      code: "TIKTOK_NETWORK_ERROR",
+      error: `Could not poll TikTok publish status: ${e?.message || String(e)}`,
+    };
+  }
+
+  // Still uploading/processing after the poll budget. Do not claim
+  // success — hand back the publish_id so it can be checked again.
+  return {
+    success: false, platform: "tiktok", publishedAt, mode: "real",
+    platformPostId: publishId,
+    code: "TIKTOK_STATUS_PENDING",
+    error:
+      `TikTok is still processing this video (last status: ${lastStatus}). ` +
+      `No share URL yet — check publish_id ${publishId} again shortly.`,
+  };
 }
 
 /**
- * Instagram Graph API — for Reels / single video posts.
- * Endpoint: https://graph.facebook.com/v18.0/{ig-user-id}/media
- * Real flow is two-step: create media container, then publish. We
- * implement the first step and let the frontend poll for status.
+ * Instagram Graph API — two-step content publishing.
+ *
+ *  1. POST /{ig-user-id}/media        → create the media container
+ *  2. poll /{container-id}?fields=status_code until FINISHED
+ *  3. POST /{ig-user-id}/media_publish → publish the container
+ *  4. GET /{media-id}?fields=permalink → the real post URL
  */
 async function publishInstagram(
   userId: string,
@@ -249,105 +396,193 @@ async function publishInstagram(
       error: "Instagram requires a media URL.", code: "NO_MEDIA", mode: "real",
     };
   }
+
+  const graph = "https://graph.facebook.com/v18.0";
+  const isVideo = /\.(mp4|mov|webm|m4v)/i.test(mediaUrl) ||
+    (req.content.mediaUrls?.[0] || "").includes(".mp4");
+
+  // ── Step 1: create the media container ─────────────────────────
+  let creationId: string | undefined;
   try {
-    const isVideo = /\.(mp4|mov|webm)/i.test(mediaUrl);
     const params = new URLSearchParams();
-    params.set("media_type", isVideo ? "REELS" : "IMAGE");
-    params.set("video_url", mediaUrl);
+    params.set("access_token", accessToken);
     params.set("caption", req.content.caption || "");
-    if (isVideo) params.set("share_to_feed", "true");
-    const url = `https://graph.facebook.com/v18.0/${encodeURIComponent(igUserId)}/media?access_token=${encodeURIComponent(accessToken)}&${params.toString()}`;
-    const res = await fetch(url, { method: "POST" });
-    if (res.ok) {
-      const data: any = await res.json().catch(() => ({}));
+    if (isVideo) {
+      params.set("media_type", "REELS");
+      params.set("video_url", mediaUrl);
+      params.set("share_to_feed", "true");
+    } else {
+      params.set("image_url", mediaUrl);
+    }
+
+    const res = await apiFetch(`${graph}/${encodeURIComponent(igUserId)}/media`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: params.toString(),
+    });
+
+    if (!res.ok) {
       return {
-        success: true, platform: "instagram", publishedAt, mode: "real",
-        platformPostId: data?.id || `ig_${Date.now()}`,
-        postUrl: data?.id
-          ? `https://www.instagram.com/p/${data.id}`
-          : `https://www.instagram.com/p/${Date.now()}`,
+        success: false, platform: "instagram", publishedAt, mode: "real",
+        code: "INSTAGRAM_CONTAINER_FAILED",
+        error: `Instagram rejected the media container (HTTP ${res.status}): ${await readErrorMessage(res)}`,
       };
     }
-    return mockPublish("instagram", req, publishedAt, `instagram_api_${res.status}`);
-  } catch (e) {
-    return mockPublish("instagram", req, publishedAt, "instagram_network_error");
+    const body: any = await res.json().catch(() => ({}));
+    creationId = body?.id;
+    if (!creationId) {
+      return {
+        success: false, platform: "instagram", publishedAt, mode: "real",
+        code: "INSTAGRAM_NO_CONTAINER_ID",
+        error: "Instagram did not return a container id; nothing was published.",
+      };
+    }
+  } catch (e: any) {
+    return {
+      success: false, platform: "instagram", publishedAt, mode: "real",
+      code: "INSTAGRAM_NETWORK_ERROR",
+      error: `Could not reach Instagram: ${e?.message || String(e)}`,
+    };
   }
+
+  // ── Step 2: wait for the container to finish processing ────────
+  let lastStatusCode = "UNKNOWN";
+  try {
+    for (let attempt = 0; attempt < POLL_ATTEMPTS; attempt++) {
+      const res = await apiFetch(
+        `${graph}/${encodeURIComponent(creationId)}?fields=status_code,status&access_token=${encodeURIComponent(accessToken)}`,
+        { method: "GET" }
+      );
+      if (!res.ok) {
+        return {
+          success: false, platform: "instagram", publishedAt, mode: "real",
+          platformPostId: creationId,
+          code: "INSTAGRAM_STATUS_FAILED",
+          error: `Instagram container status check failed (HTTP ${res.status}): ${await readErrorMessage(res)}`,
+        };
+      }
+      const body: any = await res.json().catch(() => ({}));
+      lastStatusCode = body?.status_code || "UNKNOWN";
+
+      if (lastStatusCode === "ERROR" || lastStatusCode === "EXPIRED") {
+        return {
+          success: false, platform: "instagram", publishedAt, mode: "real",
+          platformPostId: creationId,
+          code: "INSTAGRAM_CONTAINER_FAILED",
+          error: `Instagram could not process the media (${lastStatusCode})${body?.status ? `: ${body.status}` : ""}.`,
+        };
+      }
+      if (lastStatusCode === "FINISHED") break;
+      if (attempt < POLL_ATTEMPTS - 1) await sleep(POLL_INTERVAL_MS);
+    }
+  } catch (e: any) {
+    return {
+      success: false, platform: "instagram", publishedAt, mode: "real",
+      platformPostId: creationId,
+      code: "INSTAGRAM_NETWORK_ERROR",
+      error: `Could not poll the Instagram container: ${e?.message || String(e)}`,
+    };
+  }
+
+  // ── Step 3: publish the container (media_publish) ──────────────
+  let mediaId: string | undefined;
+  try {
+    const params = new URLSearchParams();
+    params.set("creation_id", creationId);
+    params.set("access_token", accessToken);
+
+    const res = await apiFetch(`${graph}/${encodeURIComponent(igUserId)}/media_publish`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: params.toString(),
+    });
+
+    if (!res.ok) {
+      return {
+        success: false, platform: "instagram", publishedAt, mode: "real",
+        platformPostId: creationId,
+        code: "INSTAGRAM_PUBLISH_FAILED",
+        error:
+          `Instagram created the container but media_publish failed (HTTP ${res.status}, ` +
+          `container ${creationId}, last status ${lastStatusCode}): ${await readErrorMessage(res)}`,
+      };
+    }
+    const body: any = await res.json().catch(() => ({}));
+    mediaId = body?.id;
+    if (!mediaId) {
+      return {
+        success: false, platform: "instagram", publishedAt, mode: "real",
+        platformPostId: creationId,
+        code: "INSTAGRAM_NO_MEDIA_ID",
+        error: "Instagram media_publish returned no media id; the post is unconfirmed.",
+      };
+    }
+  } catch (e: any) {
+    return {
+      success: false, platform: "instagram", publishedAt, mode: "real",
+      platformPostId: creationId,
+      code: "INSTAGRAM_NETWORK_ERROR",
+      error: `Could not publish the Instagram container ${creationId}: ${e?.message || String(e)}`,
+    };
+  }
+
+  // ── Step 4: look up the real permalink (best effort) ───────────
+  let postUrl: string | undefined;
+  try {
+    const res = await apiFetch(
+      `${graph}/${encodeURIComponent(mediaId)}?fields=permalink&access_token=${encodeURIComponent(accessToken)}`,
+      { method: "GET" }
+    );
+    if (res.ok) {
+      const body: any = await res.json().catch(() => ({}));
+      postUrl = body?.permalink || undefined;
+    }
+  } catch {
+    // Published successfully; a missing permalink is not a failure.
+  }
+
+  return {
+    success: true, platform: "instagram", publishedAt, mode: "real",
+    platformPostId: mediaId,
+    postUrl,
+  };
 }
 
 /**
- * Structured mocks for the other 5 platforms. They produce realistic
- * success/failure shapes and the same record-keeping as the real
- * publishers. When keys land, swap the function body for the real
- * API call — the rest of the app keeps working unchanged.
+ * Platforms with no real publishing implementation yet. They return an
+ * explicit failure — never a fabricated success — so callers and users
+ * are not told a post was made when none was.
  */
-function mockPublish(
-  platform: PlatformId,
-  req: PublishRequest,
-  publishedAt: string,
-  prefix: string
-): PublishResult {
-  const id = `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+function notImplemented(platform: PlatformId, publishedAt: string): PublishResult {
   return {
-    success: true, platform, publishedAt, mode: "mock",
-    platformPostId: id,
-    postUrl: `https://${platform}.com/post/${id}`,
+    success: false, platform, publishedAt, mode: "real",
+    code: "NOT_IMPLEMENTED",
+    error: `Publishing to ${platform} is not implemented yet — no post was made.`,
   };
 }
 
 async function publishFacebook(userId: string, req: PublishRequest): Promise<PublishResult> {
-  const publishedAt = nowIso();
-  const token = req.platformConfig?.accessToken || getDecryptedAccessToken(userId, "facebook");
-  if (!token) {
-    return { success: false, platform: "facebook", publishedAt, error: "Facebook access token not found.", code: "NO_TOKEN", mode: "mock" };
-  }
-  return mockPublish("facebook", req, publishedAt, "fb_mock");
+  return notImplemented("facebook", nowIso());
 }
 
 async function publishYouTube(userId: string, req: PublishRequest): Promise<PublishResult> {
-  const publishedAt = nowIso();
-  const token = req.platformConfig?.accessToken || getDecryptedAccessToken(userId, "youtube");
-  if (!token) {
-    return { success: false, platform: "youtube", publishedAt, error: "YouTube access token not found.", code: "NO_TOKEN", mode: "mock" };
-  }
-  return mockPublish("youtube", req, publishedAt, "yt_mock");
+  return notImplemented("youtube", nowIso());
 }
 
 async function publishLinkedIn(userId: string, req: PublishRequest): Promise<PublishResult> {
-  const publishedAt = nowIso();
-  const token = req.platformConfig?.accessToken || getDecryptedAccessToken(userId, "linkedin");
-  if (!token) {
-    return { success: false, platform: "linkedin", publishedAt, error: "LinkedIn access token not found.", code: "NO_TOKEN", mode: "mock" };
-  }
-  return mockPublish("linkedin", req, publishedAt, "li_mock");
+  return notImplemented("linkedin", nowIso());
 }
 
 async function publishSnapchat(userId: string, req: PublishRequest): Promise<PublishResult> {
-  const publishedAt = nowIso();
-  const token = req.platformConfig?.accessToken || getDecryptedAccessToken(userId, "snapchat");
-  if (!token) {
-    return { success: false, platform: "snapchat", publishedAt, error: "Snapchat access token not found.", code: "NO_TOKEN", mode: "mock" };
-  }
-  return mockPublish("snapchat", req, publishedAt, "sc_mock");
+  return notImplemented("snapchat", nowIso());
 }
 
 async function publishPinterest(userId: string, req: PublishRequest): Promise<PublishResult> {
-  const publishedAt = nowIso();
-  const token = req.platformConfig?.accessToken || getDecryptedAccessToken(userId, "pinterest");
-  if (!token) {
-    return { success: false, platform: "pinterest", publishedAt, error: "Pinterest access token not found.", code: "NO_TOKEN", mode: "mock" };
-  }
-  return mockPublish("pinterest", req, publishedAt, "pi_mock");
+  return notImplemented("pinterest", nowIso());
 }
 
 async function publishTwitter(userId: string, req: PublishRequest): Promise<PublishResult> {
-  const publishedAt = nowIso();
-  const token = req.platformConfig?.accessToken || getDecryptedAccessToken(userId, "twitter");
-  if (!token) {
-    return { success: false, platform: "twitter", publishedAt, error: "X/Twitter access token not found.", code: "NO_TOKEN", mode: "mock" };
-  }
-  // Twitter/X API: POST /2/tweets
-  // Enforce 280-char limit (truncation happens in safeReq already)
-  return mockPublish("twitter", req, publishedAt, "tw_mock");
+  return notImplemented("twitter", nowIso());
 }
 
 // ─── Per-platform dispatcher ───────────────────────────────────
